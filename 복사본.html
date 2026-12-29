@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>클립 크롭</title>
+<style>
+  :root { --bg:#1e1f22; --panel:#2b2d31; --fg:#e6e6e6; --muted:#9aa0a6; --accent:#4f8cff; --ok:#3ecf8e; }
+  * { box-sizing: border-box; }
+  html, body { margin:0; height:100%; background:var(--bg); color:var(--fg);
+    font: 14px -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", sans-serif; }
+  body { display:flex; flex-direction:column; }
+  header { display:flex; gap:8px; align-items:center; padding:8px 12px; background:var(--panel); flex-wrap:wrap; }
+  button { background:#3a3d44; color:var(--fg); border:1px solid #4a4d55; border-radius:6px;
+    padding:6px 10px; cursor:pointer; font:inherit; }
+  button:hover { background:#454952; }
+  button.active { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button.primary { background:var(--ok); border-color:var(--ok); color:#06210f; font-weight:600; }
+  input[type=color] { width:32px; height:30px; border:none; background:none; padding:0; cursor:pointer; }
+  .sep { width:1px; height:22px; background:#4a4d55; margin:0 4px; }
+  .hint { color:var(--muted); margin-left:auto; font-size:12px; }
+  main { flex:1; display:flex; align-items:center; justify-content:center; overflow:hidden; position:relative; }
+  #stage { position:relative; line-height:0; }
+  canvas { display:block; }
+  #overlay { position:absolute; inset:0; cursor:crosshair; }
+  #empty { text-align:center; color:var(--muted); line-height:1.8; }
+  #empty kbd { background:#3a3d44; border-radius:4px; padding:2px 6px; color:var(--fg); }
+  #toast { position:fixed; bottom:24px; left:50%; transform:translateX(-50%); background:var(--ok); color:#06210f;
+    padding:10px 18px; border-radius:8px; font-weight:600; opacity:0; transition:opacity .2s; pointer-events:none; }
+  #toast.show { opacity:1; }
+  #toast.err { background:#ff6b6b; color:#2a0000; }
+</style>
+</head>
+<body>
+<header>
+  <button id="btnPaste" title="클립보드에서 불러오기 (⌘V)">📋 붙여넣기</button>
+  <span class="sep"></span>
+  <button data-tool="crop" class="active" title="C">✂️ 자르기</button>
+  <button data-tool="box" title="B">▭ 박스</button>
+  <button data-tool="pen" title="P">✏️ 펜</button>
+  <button data-tool="blur" title="M">▦ 모자이크</button>
+  <input type="color" id="color" value="#ff3b30" title="색상">
+  <span class="sep"></span>
+  <button id="btnUndo" title="⌘Z">↶ 되돌리기</button>
+  <button id="btnCopy" class="primary" title="Enter / ⌘C">복사</button>
+  <span class="hint">⌘V 붙여넣기 · 드래그로 영역 선택 · Enter/⌘C 복사 · Esc 선택 해제</span>
+</header>
+<main>
+  <div id="empty">스크린샷을 찍은 뒤 <kbd>⌘V</kbd> 를 누르세요<br>(또는 이미지를 드래그해서 놓기)</div>
+  <div id="stage" hidden>
+    <canvas id="view"></canvas>
+    <canvas id="overlay"></canvas>
+  </div>
+</main>
+<div id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const view = $('#view'), overlay = $('#overlay');
+const vctx = view.getContext('2d'), octx = overlay.getContext('2d');
+let img = null;            // working canvas at full resolution
+let history = [];
+let tool = 'crop';
+let scale = 1;
+let sel = null;            // selection in image coords {x,y,w,h}
+let drag = null;
+let penPath = null;
+
+function toast(msg, err) {
+  const t = $('#toast'); t.textContent = msg; t.classList.toggle('err', !!err);
+  t.classList.add('show'); clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove('show'), 1400);
+}
+
+function loadImageFromBlob(blob) {
+  const url = URL.createObjectURL(blob);
+  const im = new Image();
+  im.onload = () => {
+    const c = document.createElement('canvas');
+    c.width = im.naturalWidth; c.height = im.naturalHeight;
+    c.getContext('2d').drawImage(im, 0, 0);
+    img = c; history = []; sel = null;
+    $('#empty').hidden = true; $('#stage').hidden = false;
+    layout(); URL.revokeObjectURL(url);
+  };
+  im.src = url;
+}
+
+function layout() {
+  if (!img) return;
+  const m = $('main').getBoundingClientRect();
+  const dpr = window.devicePixelRatio || 1;
+  // show screenshots at their "point" size when possible (retina = 2x pixels)
+  scale = Math.min((m.width - 32) / img.width, (m.height - 32) / img.height, 1 / dpr);
+  if (scale <= 0) scale = 0.1;
+  const w = Math.round(img.width * scale), h = Math.round(img.height * scale);
+  for (const c of [view, overlay]) {
+    c.style.width = w + 'px'; c.style.height = h + 'px';
+    c.width = Math.round(w * dpr); c.height = Math.round(h * dpr);
+  }
+  render();
+}
+
+function render() {
+  if (!img) return;
+  vctx.imageSmoothingQuality = 'high';
+  vctx.clearRect(0, 0, view.width, view.height);
+  vctx.drawImage(img, 0, 0, view.width, view.height);
+  drawOverlay();
+}
+
+function drawOverlay() {
+  const k = view.width / img.width;
+  octx.clearRect(0, 0, overlay.width, overlay.height);
+  const r = drag && drag.rect ? drag.rect : (tool === 'crop' ? sel : null);
+  if (!r) return;
+  const x = r.x * k, y = r.y * k, w = r.w * k, h = r.h * k;
+  if (tool === 'crop' || !drag) {
+    octx.fillStyle = 'rgba(0,0,0,0.5)';
+    octx.fillRect(0, 0, overlay.width, overlay.height);
+    octx.clearRect(x, y, w, h);
+    octx.strokeStyle = '#fff'; octx.setLineDash([6, 4]); octx.lineWidth = 1.5;
+    octx.strokeRect(x + .5, y + .5, w, h); octx.setLineDash([]);
+    octx.fillStyle = '#fff'; octx.font = `${12 * (window.devicePixelRatio||1)}px -apple-system`;
+    octx.fillText(`${Math.round(r.w)} × ${Math.round(r.h)}`, x + 4, y > 20 ? y - 6 : y + h + 16);
+  } else if (tool === 'box') {
+    octx.strokeStyle = $('#color').value; octx.lineWidth = lineW() * k;
+    octx.strokeRect(x, y, w, h);
+  } else if (tool === 'blur') {
+    octx.strokeStyle = '#fff'; octx.setLineDash([4, 3]); octx.strokeRect(x, y, w, h); octx.setLineDash([]);
+  }
+}
+
+const lineW = () => Math.max(3, Math.round(Math.min(img.width, img.height) / 250));
+
+function toImg(e) {
+  const b = overlay.getBoundingClientRect();
+  return {
+    x: Math.max(0, Math.min(img.width, (e.clientX - b.left) / b.width * img.width)),
+    y: Math.max(0, Math.min(img.height, (e.clientY - b.top) / b.height * img.height)),
+  };
+}
+const norm = (a, b) => ({ x: Math.min(a.x, b.x), y: Math.min(a.y, b.y), w: Math.abs(a.x - b.x), h: Math.abs(a.y - b.y) });
+
+function snapshot() { const c = document.createElement('canvas'); c.width = img.width; c.height = img.height; c.getContext('2d').drawImage(img, 0, 0); history.push(c); if (history.length > 30) history.shift(); }
+
+overlay.addEventListener('pointerdown', e => {
+  if (!img) return;
+  overlay.setPointerCapture(e.pointerId);
+  const p = toImg(e);
+  drag = { start: p, rect: null };
+  if (tool === 'pen') {
+    snapshot();
+    penPath = [p];
+  }
+});
+overlay.addEventListener('pointermove', e => {
+  if (!drag) return;
+  const p = toImg(e);
+  if (tool === 'pen') {
+    const ctx = img.getContext('2d');
+    const last = penPath[penPath.length - 1];
+    ctx.strokeStyle = $('#color').value; ctx.lineWidth = lineW(); ctx.lineCap = ctx.lineJoin = 'round';
+    ctx.beginPath(); ctx.moveTo(last.x, last.y); ctx.lineTo(p.x, p.y); ctx.stroke();
+    penPath.push(p); render(); return;
+  }
+  drag.rect = norm(drag.start, p);
+  drawOverlay();
+});
+overlay.addEventListener('pointerup', e => {
+  if (!drag) return;
+  const r = drag.rect; drag = null;
+  if (tool === 'pen') { penPath = null; return; }
+  if (!r || r.w < 3 || r.h < 3) { if (tool === 'crop') sel = null; drawOverlay(); return; }
+  if (tool === 'crop') { sel = r; }
+  else if (tool === 'box') {
+    snapshot();
+    const ctx = img.getContext('2d'); ctx.strokeStyle = $('#color').value; ctx.lineWidth = lineW();
+    ctx.strokeRect(r.x, r.y, r.w, r.h);
+  } else if (tool === 'blur') {
+    snapshot(); pixelate(r);
+  }
+  render();
+});
+
+function pixelate(r) {
+  const x = Math.round(r.x), y = Math.round(r.y), w = Math.round(r.w), h = Math.round(r.h);
+  const block = Math.max(8, Math.round(Math.min(img.width, img.height) / 80));
+  const t = document.createElement('canvas');
+  t.width = Math.max(1, Math.ceil(w / block)); t.height = Math.max(1, Math.ceil(h / block));
+  const tc = t.getContext('2d'); tc.drawImage(img, x, y, w, h, 0, 0, t.width, t.height);
+  const ctx = img.getContext('2d'); ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(t, 0, 0, t.width, t.height, x, y, w, h); ctx.imageSmoothingEnabled = true;
+}
+
+function setTool(t) {
+  tool = t;
+  document.querySelectorAll('[data-tool]').forEach(b => b.classList.toggle('active', b.dataset.tool === t));
+  drawOverlay();
+}
+document.querySelectorAll('[data-tool]').forEach(b => b.onclick = () => setTool(b.dataset.tool));
+
+function undo() {
+  if (!history.length) { toast('되돌릴 게 없어요', true); return; }
+  img = history.pop(); render();
+}
+
+async function copyOut() {
+  if (!img) { toast('먼저 이미지를 붙여넣으세요', true); return; }
+  let out = img;
+  if (sel) {
+    const x = Math.round(sel.x), y = Math.round(sel.y), w = Math.round(sel.w), h = Math.round(sel.h);
+    out = document.createElement('canvas'); out.width = w; out.height = h;
+    out.getContext('2d').drawImage(img, x, y, w, h, 0, 0, w, h);
+  }
+  try {
+    const blobPromise = new Promise(res => out.toBlob(res, 'image/png'));
+    await navigator.clipboard.write([new ClipboardItem({ 'image/png': blobPromise })]);
+    toast(sel ? `✓ 잘라서 복사됨 (${out.width}×${out.height})` : '✓ 전체 이미지 복사됨');
+  } catch (err) {
+    console.error(err); toast('복사 실패: ' + err.message, true);
+  }
+}
+
+async function pasteFromButton() {
+  try {
+    const items = await navigator.clipboard.read();
+    for (const it of items) {
+      const type = it.types.find(t => t.startsWith('image/'));
+      if (type) { loadImageFromBlob(await it.getType(type)); return; }
+    }
+    toast('클립보드에 이미지가 없어요', true);
+  } catch (err) { toast('⌘V 로 붙여넣어 주세요', true); }
+}
+
+document.addEventListener('paste', e => {
+  const f = [...e.clipboardData.items].find(i => i.type.startsWith('image/'));
+  if (f) { e.preventDefault(); loadImageFromBlob(f.getAsFile()); }
+  else toast('클립보드에 이미지가 없어요', true);
+});
+document.addEventListener('dragover', e => e.preventDefault());
+document.addEventListener('drop', e => {
+  e.preventDefault();
+  const f = [...e.dataTransfer.files].find(f => f.type.startsWith('image/'));
+  if (f) loadImageFromBlob(f);
+});
+
+document.addEventListener('keydown', e => {
+  const mod = e.metaKey || e.ctrlKey;
+  if (mod && e.key.toLowerCase() === 'c') { e.preventDefault(); copyOut(); }
+  else if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); }
+  else if (mod) return;
+  else if (e.key === 'Enter') { e.preventDefault(); copyOut(); }
+  else if (e.key === 'Escape') { sel = null; drawOverlay(); }
+  else if (e.key === 'c') setTool('crop');
+  else if (e.key === 'b') setTool('box');
+  else if (e.key === 'p') setTool('pen');
+  else if (e.key === 'm') setTool('blur');
+});
+
+$('#btnPaste').onclick = pasteFromButton;
+$('#btnUndo').onclick = undo;
+$('#btnCopy').onclick = copyOut;
+window.addEventListener('resize', layout);
+</script>
+</body>
+</html>
